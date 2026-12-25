@@ -4,6 +4,13 @@
 
 
 Part of **The Jacket**. Generalized from a working channel tool that
+
+**The family — one system, every piece on its own page:**
+
+- [The Jacket](https://github.com/figuredave/the-jacket-muse) — the whole system these pieces came from
+- [Never-Twice Bank](https://github.com/figuredave/never-twice-bank) — a content bank that refuses duplicates by record — nothing the same twice
+- [Proof Pack Builder](https://github.com/figuredave/proof-pack-builder) — packs the screenshot proof behind a claim, stamped with address and time
+- [Profile Doctor](https://github.com/figuredave/profile-doctor) — reads your public profile pages with cold eyes and flags what a stranger can't see
 judges Shorts covers for a living.
 
 ## The law it comes from
