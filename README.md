@@ -1,5 +1,7 @@
 # GRID JUDGE — judge what's served, not what you made
 
+*Technical name: Safe-area validation with perceptual-hash similarity checks.*
+
 ![Grid Judge](grid-judge.png)
 
 
