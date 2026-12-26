@@ -148,7 +148,10 @@ def strip_sd(image, side):
     strip_width = max(1, int(width * 0.06))
     box = (0, 0, strip_width, height) if side == "left" else \
         (width - strip_width, 0, width, height)
-    return round(statistics.pstdev(list(gray.crop(box).getdata())), 2)
+    pixels = list(gray.crop(box).getdata())
+    if not pixels:
+        return 0.0
+    return round(statistics.pstdev(pixels), 2)
 
 
 def text_reasons(texts, boxes, tile_width, tile_height, cfg):
@@ -176,21 +179,33 @@ def text_reasons(texts, boxes, tile_width, tile_height, cfg):
     return reasons, position
 
 
+def try_open_image(path):
+    """Open an image fully; return (image, None) or (None, the error).
+    One reader for every command, so a file that cannot be read is
+    the same fact everywhere it is met."""
+    try:
+        image = Image.open(path).convert("RGB")
+        image.load()
+        return image, None
+    except Exception as exc:
+        return None, exc
+
+
 def judge(path, cfg, compare=()):
     readings, reasons = {}, []
     if not os.path.isfile(path):
         return "FAIL", ["no_cover:file_missing"], {"cover_present": False}
-    try:
-        image = Image.open(path).convert("RGB")
-        image.load()
-    except Exception as e:
-        return "FAIL", [f"no_cover:unreadable:{type(e).__name__}"], \
+    image, error = try_open_image(path)
+    if image is None:
+        return "FAIL", [f"no_cover:unreadable:{type(error).__name__}"], \
             {"cover_present": False}
     readings["cover_present"] = True
     readings["cover_size"] = list(image.size)
 
     tile, tile_box = tile_crop(image, cfg)
     tile_width, tile_height = tile.size
+    if tile_width == 0 or tile_height == 0:
+        return "FAIL", ["no_cover:image_too_small_for_a_tile"], readings
     tile_path = os.path.splitext(path)[0] + ".tile.jpg"
     tile.save(tile_path, quality=92)
     readings["tile"] = {"box": tile_box,
@@ -250,7 +265,10 @@ def judge(path, cfg, compare=()):
 
 
 def calibrate(path, cfg):
-    image = Image.open(path).convert("RGB")
+    image, error = try_open_image(path)
+    if image is None:
+        print(f"calibrate: cannot read the master {path} ({error})")
+        return 2
     tile, _ = tile_crop(image, cfg)
     got = ocr(tile)
     if got is None:
@@ -268,6 +286,40 @@ def calibrate(path, cfg):
     return 0
 
 
+NUMERIC_KEYS = ("master_point_bottom", "position_margin", "safe_zone_x",
+                "safe_zone_top", "flat_sd", "similar_max")
+
+
+def config_problem(cfg):
+    """Name the first thing wrong with a config, or None if it is sound.
+    A config is user-supplied input: a bad one must read as a named
+    config error, never as a crash mid-judgment."""
+    spec = cfg.get("tile_spec")
+    if spec != "short" and spec not in RATIO_SPECS:
+        return f"unknown tile_spec {spec!r}"
+    rect = cfg.get("tile_rect")
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4 or \
+            not all(isinstance(value, (int, float)) for value in rect):
+        return "tile_rect must be four numbers [left, top, right, bottom]"
+    for key in NUMERIC_KEYS:
+        if not isinstance(cfg.get(key), (int, float)):
+            return f"{key} must be a number, not {cfg.get(key)!r}"
+    return None
+
+
+def load_config_file(path):
+    """Read a config file into a dict; raise ValueError naming the
+    problem when the file cannot be read or holds no object."""
+    try:
+        with open(path) as config_file:
+            data = json.load(config_file)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"could not read the config {path} ({exc})")
+    if not isinstance(data, dict):
+        raise ValueError(f"the config {path} does not hold a config object")
+    return data
+
+
 def main(argv):
     if len(argv) < 3:
         print(__doc__)
@@ -279,23 +331,39 @@ def main(argv):
     while rest:
         arg = rest.pop(0)
         if arg == "--config":
-            cfg.update(json.load(open(rest.pop(0))))
+            if not rest:
+                print("--config needs a config file path")
+                return 2
+            try:
+                cfg.update(load_config_file(rest.pop(0)))
+            except ValueError as exc:
+                print(f"config error: {exc}")
+                return 2
         elif arg == "--compare":
             while rest and not rest[0].startswith("--"):
                 compare.append(rest.pop(0))
         else:
             print(f"unknown argument {arg}")
             return 2
+    problem = config_problem(cfg)
+    if problem:
+        print(f"config error: {problem}")
+        return 2
     if cmd == "calibrate":
         return calibrate(path, cfg)
     if cmd != "judge":
         print(__doc__)
         return 2
-    verdict, reasons, readings = judge(path, cfg, compare)
-    report = {"cover": path, "verdict": verdict, "reasons": reasons,
-              "readings": readings}
-    out = os.path.splitext(path)[0] + ".gridjudge.json"
-    json.dump(report, open(out, "w"), indent=1)
+    try:
+        verdict, reasons, readings = judge(path, cfg, compare)
+        report = {"cover": path, "verdict": verdict, "reasons": reasons,
+                  "readings": readings}
+        out = os.path.splitext(path)[0] + ".gridjudge.json"
+        with open(out, "w") as report_file:
+            json.dump(report, report_file, indent=1)
+    except OSError as exc:
+        print(f"could not write the tile or report beside the cover ({exc})")
+        return 2
     print(f"GRID JUDGE {path}")
     print(f"  cover_present: {readings.get('cover_present')}")
     tile_info = readings.get("tile", {})
