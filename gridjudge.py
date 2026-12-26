@@ -58,34 +58,37 @@ RATIO_SPECS = {"center-2:3": (2, 3), "center-3:5": (3, 5),
                "center-4:5": (4, 5), "center-1:1": (1, 1)}
 
 
-def tile_crop(im, cfg):
+def tile_crop(image, cfg):
     """The tile the grid serves. Returns (tile_image, box)."""
-    w, h = im.size
+    width, height = image.size
     spec = cfg["tile_spec"]
     if spec == "short":
-        l, t, r, b = cfg["tile_rect"]
-        box = (int(l * w), int(t * h), int(r * w), int(b * h))
+        left, top, right, bottom = cfg["tile_rect"]
+        box = (int(left * width), int(top * height),
+               int(right * width), int(bottom * height))
     elif spec in RATIO_SPECS:
-        rw, rh = RATIO_SPECS[spec]
-        target = rw / rh
-        if w / h > target:
-            nw = int(h * target)
-            box = ((w - nw) // 2, 0, (w + nw) // 2, h)
+        ratio_width, ratio_height = RATIO_SPECS[spec]
+        target = ratio_width / ratio_height
+        if width / height > target:
+            new_width = int(height * target)
+            box = ((width - new_width) // 2, 0,
+                   (width + new_width) // 2, height)
         else:
-            nh = int(w / target)
-            box = (0, (h - nh) // 2, w, (h + nh) // 2)
+            new_height = int(width / target)
+            box = (0, (height - new_height) // 2, width,
+                   (height + new_height) // 2)
     else:
         raise ValueError(f"unknown tile_spec {spec!r}")
-    return im.crop(box), box
+    return image.crop(box), box
 
 
 _engine = None
 
 
-def ocr(im):
+def ocr(image):
     """RapidOCR, 2x upscale, conf >= 0.45 (the recipe the source tool
-    settled on). Returns (texts, boxes) in im's own pixels, or None
-    when rapidocr is not installed."""
+    settled on). Returns (texts, boxes) in the image's own pixels, or
+    None when rapidocr is not installed."""
     global _engine
     try:
         if _engine is None:
@@ -93,53 +96,84 @@ def ocr(im):
             _engine = RapidOCR()
     except Exception:
         return None
-    big = im.resize((im.size[0] * 2, im.size[1] * 2), Image.LANCZOS)
-    res, _ = _engine(big)
+    big = image.resize((image.size[0] * 2, image.size[1] * 2),
+                       Image.LANCZOS)
+    result, _ = _engine(big)
     texts, boxes = [], []
-    for box, text, conf in (res or []):
+    for box, text, conf in (result or []):
         if conf >= 0.45 and text.strip():
             texts.append(text.strip())
-            xs = [p[0] / 2 for p in box]
-            ys = [p[1] / 2 for p in box]
-            boxes.append((min(xs), min(ys), max(xs), max(ys)))
+            x_coords = [point[0] / 2 for point in box]
+            y_coords = [point[1] / 2 for point in box]
+            boxes.append((min(x_coords), min(y_coords),
+                          max(x_coords), max(y_coords)))
     return texts, boxes
 
 
-def canvas_crop(im, thresh=6):
+def canvas_crop(image, thresh=6):
     """Trim canvas bars (pillarbox/letterbox) before hashing, so a
     cover served on a padded canvas hashes like the cover itself."""
-    g = im.convert("L")
-    w, h = g.size
-    colmeans = list(g.resize((w, 1)).getdata())
-    rowmeans = list(g.resize((1, h)).getdata())
-    xs = [i for i, m in enumerate(colmeans) if m > thresh]
-    ys = [i for i, m in enumerate(rowmeans) if m > thresh]
-    if not xs or not ys:
-        return im
-    box = (xs[0], ys[0], xs[-1] + 1, ys[-1] + 1)
-    if (box[2] - box[0]) < 0.25 * w or (box[3] - box[1]) < 0.25 * h:
-        return im
-    return im.crop(box) if box != (0, 0, w, h) else im
+    gray = image.convert("L")
+    width, height = gray.size
+    col_means = list(gray.resize((width, 1)).getdata())
+    row_means = list(gray.resize((1, height)).getdata())
+    bright_cols = [i for i, mean in enumerate(col_means) if mean > thresh]
+    bright_rows = [i for i, mean in enumerate(row_means) if mean > thresh]
+    if not bright_cols or not bright_rows:
+        return image
+    box = (bright_cols[0], bright_rows[0],
+           bright_cols[-1] + 1, bright_rows[-1] + 1)
+    if (box[2] - box[0]) < 0.25 * width or \
+            (box[3] - box[1]) < 0.25 * height:
+        return image
+    return image.crop(box) if box != (0, 0, width, height) else image
 
 
-def dhash(im, size=8):
-    g = canvas_crop(im.convert("RGB")).convert("L").resize(
+def dhash(image, size=8):
+    gray = canvas_crop(image.convert("RGB")).convert("L").resize(
         (size + 1, size), Image.LANCZOS)
-    px = list(g.getdata())
-    return [1 if px[r * (size + 1) + c] > px[r * (size + 1) + c + 1] else 0
-            for r in range(size) for c in range(size)]
+    pixels = list(gray.getdata())
+    return [1 if pixels[row * (size + 1) + col] >
+            pixels[row * (size + 1) + col + 1] else 0
+            for row in range(size) for col in range(size)]
 
 
-def dist(a, b):
-    return sum(1 for x, y in zip(a, b) if x != y)
+def dist(first, second):
+    return sum(1 for x, y in zip(first, second) if x != y)
 
 
-def strip_sd(im, side):
-    g = im.convert("L")
-    w, h = g.size
-    sw = max(1, int(w * 0.06))
-    box = (0, 0, sw, h) if side == "left" else (w - sw, 0, w, h)
-    return round(statistics.pstdev(list(g.crop(box).getdata())), 2)
+def strip_sd(image, side):
+    gray = image.convert("L")
+    width, height = gray.size
+    strip_width = max(1, int(width * 0.06))
+    box = (0, 0, strip_width, height) if side == "left" else \
+        (width - strip_width, 0, width, height)
+    return round(statistics.pstdev(list(gray.crop(box).getdata())), 2)
+
+
+def text_reasons(texts, boxes, tile_width, tile_height, cfg):
+    """The cutoff and position readings for the tile's text. Returns
+    (reasons, position_reading): a text box touching the safe-zone
+    inset is a cutoff; a box bottom below the master point plus the
+    margin is a position failure."""
+    reasons = []
+    margin_x = tile_width * cfg["safe_zone_x"]
+    margin_y = tile_height * cfg["safe_zone_top"]
+    for (x0, y0, x1, y1), txt in zip(boxes, texts):
+        if x0 <= margin_x or x1 >= tile_width - margin_x or y0 <= margin_y:
+            reasons.append(f"text_cutoff:{txt[:24]}")
+            break
+    limit = round(cfg["master_point_bottom"]
+                  + cfg["position_margin"], 3)
+    bottoms = [round(box[3] / tile_height, 3) for box in boxes]
+    position = {"master_point_bottom": cfg["master_point_bottom"],
+                "limit": limit, "box_bottoms": bottoms}
+    for (x0, y0, x1, y1), txt in zip(boxes, texts):
+        if y1 / tile_height > limit:
+            reasons.append(
+                f"text_position:{txt[:24]}@{round(y1 / tile_height, 2)}")
+            break
+    return reasons, position
 
 
 def judge(path, cfg, compare=()):
@@ -147,19 +181,21 @@ def judge(path, cfg, compare=()):
     if not os.path.isfile(path):
         return "FAIL", ["no_cover:file_missing"], {"cover_present": False}
     try:
-        im = Image.open(path).convert("RGB")
-        im.load()
+        image = Image.open(path).convert("RGB")
+        image.load()
     except Exception as e:
         return "FAIL", [f"no_cover:unreadable:{type(e).__name__}"], \
             {"cover_present": False}
     readings["cover_present"] = True
-    readings["cover_size"] = list(im.size)
+    readings["cover_size"] = list(image.size)
 
-    tile, box = tile_crop(im, cfg)
-    tw, th = tile.size
+    tile, tile_box = tile_crop(image, cfg)
+    tile_width, tile_height = tile.size
     tile_path = os.path.splitext(path)[0] + ".tile.jpg"
     tile.save(tile_path, quality=92)
-    readings["tile"] = {"box": box, "size": [tw, th], "saved": tile_path}
+    readings["tile"] = {"box": tile_box,
+                        "size": [tile_width, tile_height],
+                        "saved": tile_path}
 
     got = ocr(tile)
     if got is None:
@@ -169,52 +205,41 @@ def judge(path, cfg, compare=()):
         texts, boxes = got
         readings["tile_text"] = {
             "texts": texts,
-            "boxes": [[round(v) for v in b] for b in boxes]}
+            "boxes": [[round(value) for value in box] for box in boxes]}
         if not texts:
             reasons.append("no_text")
         else:
-            mx = tw * cfg["safe_zone_x"]
-            my = th * cfg["safe_zone_top"]
-            for (x0, y0, x1, y1), txt in zip(boxes, texts):
-                if x0 <= mx or x1 >= tw - mx or y0 <= my:
-                    reasons.append(f"text_cutoff:{txt[:24]}")
-                    break
-            limit = round(cfg["master_point_bottom"]
-                          + cfg["position_margin"], 3)
-            bottoms = [round(b[3] / th, 3) for b in boxes]
-            readings["text_position"] = {
-                "master_point_bottom": cfg["master_point_bottom"],
-                "limit": limit, "box_bottoms": bottoms}
-            for (x0, y0, x1, y1), txt in zip(boxes, texts):
-                if y1 / th > limit:
-                    reasons.append(
-                        f"text_position:{txt[:24]}@{round(y1 / th, 2)}")
-                    break
+            found, position = text_reasons(texts, boxes, tile_width,
+                                           tile_height, cfg)
+            readings["text_position"] = position
+            reasons.extend(found)
 
-    fb = {"tile_left_sd": strip_sd(tile, "left"),
-          "tile_right_sd": strip_sd(tile, "right"),
-          "full_left_sd": strip_sd(im, "left"),
-          "full_right_sd": strip_sd(im, "right")}
-    readings["flat_bars"] = fb
-    if fb["tile_left_sd"] < cfg["flat_sd"] and \
-            fb["tile_right_sd"] < cfg["flat_sd"]:
+    flat_bars = {"tile_left_sd": strip_sd(tile, "left"),
+                 "tile_right_sd": strip_sd(tile, "right"),
+                 "full_left_sd": strip_sd(image, "left"),
+                 "full_right_sd": strip_sd(image, "right")}
+    readings["flat_bars"] = flat_bars
+    if flat_bars["tile_left_sd"] < cfg["flat_sd"] and \
+            flat_bars["tile_right_sd"] < cfg["flat_sd"]:
         reasons.append("flat_bars:tile")
-    elif fb["full_left_sd"] < cfg["flat_sd"] and \
-            fb["full_right_sd"] < cfg["flat_sd"]:
+    elif flat_bars["full_left_sd"] < cfg["flat_sd"] and \
+            flat_bars["full_right_sd"] < cfg["flat_sd"]:
         reasons.append("flat_bars:full")
 
     if compare:
-        mine = dhash(im)
+        mine = dhash(image)
         comp = {}
         for other in compare:
             try:
-                d = dist(mine, dhash(Image.open(other).convert("RGB")))
+                distance = dist(mine, dhash(
+                    Image.open(other).convert("RGB")))
             except Exception as e:
                 comp[other] = f"unreadable:{type(e).__name__}"
                 continue
-            comp[other] = d
-            if d <= cfg["similar_max"]:
-                reasons.append(f"too_similar:{os.path.basename(other)}@{d}")
+            comp[other] = distance
+            if distance <= cfg["similar_max"]:
+                reasons.append(
+                    f"too_similar:{os.path.basename(other)}@{distance}")
         readings["not_a_copy"] = comp
 
     if "ocr_unavailable" in reasons:
@@ -225,8 +250,8 @@ def judge(path, cfg, compare=()):
 
 
 def calibrate(path, cfg):
-    im = Image.open(path).convert("RGB")
-    tile, _ = tile_crop(im, cfg)
+    image = Image.open(path).convert("RGB")
+    tile, _ = tile_crop(image, cfg)
     got = ocr(tile)
     if got is None:
         print("calibrate: rapidocr not installed — cannot read the master")
@@ -235,7 +260,7 @@ def calibrate(path, cfg):
     if not boxes:
         print("calibrate: no text read on the master tile")
         return 1
-    bottom = max(b[3] for b in boxes) / tile.size[1]
+    bottom = max(box[3] for box in boxes) / tile.size[1]
     print(f"master tile text: {' | '.join(texts)}")
     print(f"master_point_bottom = {round(bottom, 3)} "
           f"(bottom edge of the lowest text, as a fraction of tile height)")
@@ -252,14 +277,14 @@ def main(argv):
     compare = []
     rest = argv[3:]
     while rest:
-        a = rest.pop(0)
-        if a == "--config":
+        arg = rest.pop(0)
+        if arg == "--config":
             cfg.update(json.load(open(rest.pop(0))))
-        elif a == "--compare":
+        elif arg == "--compare":
             while rest and not rest[0].startswith("--"):
                 compare.append(rest.pop(0))
         else:
-            print(f"unknown argument {a}")
+            print(f"unknown argument {arg}")
             return 2
     if cmd == "calibrate":
         return calibrate(path, cfg)
@@ -273,26 +298,30 @@ def main(argv):
     json.dump(report, open(out, "w"), indent=1)
     print(f"GRID JUDGE {path}")
     print(f"  cover_present: {readings.get('cover_present')}")
-    t = readings.get("tile", {})
-    if t:
-        print(f"  tile: box {t['box']} -> {t['size'][0]}x{t['size'][1]}, "
-              f"saved {t['saved']}")
-    tt = readings.get("tile_text")
-    if isinstance(tt, dict):
-        print(f"  tile_text: {' | '.join(tt['texts']) or 'none'}")
+    tile_info = readings.get("tile", {})
+    if tile_info:
+        print(f"  tile: box {tile_info['box']} -> "
+              f"{tile_info['size'][0]}x{tile_info['size'][1]}, "
+              f"saved {tile_info['saved']}")
+    tile_text = readings.get("tile_text")
+    if isinstance(tile_text, dict):
+        print(f"  tile_text: {' | '.join(tile_text['texts']) or 'none'}")
     else:
-        print(f"  tile_text: {tt}")
-    tp = readings.get("text_position")
-    if tp:
-        print(f"  text_position: master point {tp['master_point_bottom']}, "
-              f"limit {tp['limit']}, box bottoms {tp['box_bottoms']}")
+        print(f"  tile_text: {tile_text}")
+    text_position = readings.get("text_position")
+    if text_position:
+        print(f"  text_position: master point "
+              f"{text_position['master_point_bottom']}, "
+              f"limit {text_position['limit']}, "
+              f"box bottoms {text_position['box_bottoms']}")
     if "not_a_copy" in readings:
         print(f"  not_a_copy: {readings['not_a_copy']}")
-    fb = readings.get("flat_bars", {})
-    if fb:
-        print(f"  flat_bars: tile sd L={fb['tile_left_sd']} "
-              f"R={fb['tile_right_sd']}; full sd L={fb['full_left_sd']} "
-              f"R={fb['full_right_sd']}")
+    flat_bars = readings.get("flat_bars", {})
+    if flat_bars:
+        print(f"  flat_bars: tile sd L={flat_bars['tile_left_sd']} "
+              f"R={flat_bars['tile_right_sd']}; "
+              f"full sd L={flat_bars['full_left_sd']} "
+              f"R={flat_bars['full_right_sd']}")
     print(f"VERDICT: {verdict}"
           + (f" — {', '.join(reasons)}" if reasons else ""))
     print(f"  report: {out}")
